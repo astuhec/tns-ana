@@ -416,12 +416,17 @@ def Jelements(kx,ky,qx,qy, geom, a, b, U, V, Nk):
     Same-bond pairs (exclude_same_bond=True): a hopping line (x,y,a,b) together with the V-line on the same
     bond, (x,y,a,b) or (-x,-y,b,a) (here: the Ta-Ni hybridizations on the eight V bonds). Of V n_a n_b only
     the part where the partner has the same spin as the hopping electron is Pauli-forbidden,
-    [c^dag_{a s} c_{b s}, n_{a s} n_{b s}] = 0. In J2 (compute_all_mf_matrices) its Hartree half cancels
-    exactly against the same-bond exchange terms (M4a + M4b); the opposite-spin half is a genuine Hartree
-    term. So for these pairs only the opposite-spin Hartree term is subtracted: V <n_b> instead of
-    2 V <n_b> in h and P. Then dJ2 = -mat1 of compute_all_mf_matrices(impose_deltas=True) pair by pair,
-    and dJ2 + dJ2_nonlocI is unchanged (X_int = X_kin for these pairs). See takarada/latex/tekst.tex
-    (spinless case: there the whole same-bond Hartree term is Pauli-forbidden).
+    [c^dag_{a s} c_{b s}, n_{a s} n_{b s}] = 0. In J2 (compute_all_mf_matrices) this same-spin part gives
+    four contractions, the same-spin halves of the Hartree terms M3, M6 and the exchange terms M4a, M4b,
+    which cancel together. The opposite-spin half is a genuine Hartree term. exclude_same_bond=True
+    subtracts only the opposite-spin Hartree term for these pairs: V <n_b> instead of 2 V <n_b> in h and P.
+    Then dJ2 = -mat1 of compute_all_mf_matrices(impose_deltas=True) pair by pair, and dJ2 + dJ2_nonlocI is
+    unchanged (X_int = X_kin for these pairs). The same-spin Hartree half that is then not subtracted,
+    Delta J2^S = dJ2(exclude_same_bond=False) - dJ2(exclude_same_bond=True) = - sum_nu Theta_nu s_nu rho_nu,
+    is the partner of the same-bond constant s in the SB vertex (same_bond_constant): bookkeeping B
+    (exclude_same_bond=True, s subtracted) and A (False, s = 0) give the same total, but only B gives
+    separate pieces that vanish at the PH point. See takarada/latex/tekst.tex, same-bond.tex (spinless
+    case: there the whole same-bond Hartree term is Pauli-forbidden).
 
     Returns (dJ2, dJ2_nonlocI), each (2, 6, 6, Ny, Nx) with components x, y:
       dJ2         : part with interaction bond vectors (P terms) = -mat1 of compute_all_mf_matrices
@@ -872,24 +877,36 @@ def mf_matrix4(Kymesh, Kxmesh, rho, a, b, U, V, pos, kinetic, interaction):
                                 matrix[nu, orb1 - 1, orb1_ - 1] += gh
     return -matrix * 0.5
 
-def thetas_kernel(interaction, U, V, a):
-    #storing = []
-    thetas = []
-    for i, (x, y, orb1, orb2) in enumerate(interaction):
+''' RPA channels. Every V-bond (orb1 < orb2, listed once) gives four channels rho_nu = R sigma_nu R^dag
+    (nu = 0, x, y, z) on the two orbitals of the bond, with R = P U(k, delta/2) as in rho_operators; every
+    Hubbard line gives one channel rho_U = 2 n_a. Kernel per spin (bubbles are per spin, the factor 2 for spin
+    is applied at the end of compute_chi):
+        V-bond:  Theta_0 = V, Theta_x = Theta_y = -V/2, Theta_z = -V     (0, z: Hartree; x, y: Fock)
+        Hubbard: Theta_0 = U/4                                            (Hartree only: U n_up n_dn has no
+                                                                           same-spin exchange in the charge channel)
+    include_hartree2=False keeps only the Fock channels (nu = x, y on the V-bonds), as rho_operators(...,
+    include_hartree=False) in takarada: the dynamical Hartree response is left out of the RPA.
+    rpa_channels fixes the order of the channels for thetas_kernel, rho_operators and make_single_rho_tilde. '''
+def rpa_channels(interaction, include_hartree2=True):
+    channels = []
+    for x, y, orb1, orb2 in interaction:
+        orb1, orb2 = int(orb1), int(orb2)
         if orb1 == orb2:
-            #nus = [0]
-            Vs = [U/4]
-            delta = 0.
-            thetas += Vs
-            #storing.append([orb1, orb2, delta, nus, Vs])
+            nus = [0] if include_hartree2 else []
         elif orb1 < orb2:
-            #nus = [0,1,2,3]
-            Vs = [V, -V/2, -V/2, -V]
-            delta = a * x
-            thetas += Vs
-            #storing.append([orb1, orb2, delta, nus, Vs])
-    #return storing, thetas
-    return thetas
+            nus = [0, 1, 2, 3] if include_hartree2 else [1, 2]
+        else:
+            nus = []           # the same V-bond listed in the opposite order
+        channels += [(float(x), float(y), orb1, orb2, nu) for nu in nus]
+    return channels
+
+def channel_theta(orb1, orb2, nu, U, V):
+    if orb1 == orb2:
+        return U / 4
+    return {0: V, 1: -V / 2, 2: -V / 2, 3: -V}[nu]
+
+def thetas_kernel(interaction, U, V, a, include_hartree2=True):
+    return [channel_theta(orb1, orb2, nu, U, V) for x, y, orb1, orb2, nu in rpa_channels(interaction, include_hartree2)]
 
 
 sigmas = np.zeros((4, 2, 2), dtype=np.complex128)
@@ -898,77 +915,71 @@ sigmas[1] = np.array([[0,1],[1,0]])
 sigmas[2] = np.array([[0,-1j], [1j,0]])
 sigmas[3] = np.diag([1,-1])
 
-def rho_operators(Nop, Kymesh, Kxmesh, interaction, a, b):
+def single_rho_operator(channel, a, b, Kymesh, Kxmesh):
+    ''' orbital-basis matrix (6, 6, Ny, Nx) of one channel (x, y, orb1, orb2, nu) from rpa_channels '''
+    x, y, orb1, orb2, nu = channel
     Ny, Nx = Kymesh.shape
-    rhos = np.zeros((Nop, 6, 6, Ny, Nx), dtype=np.complex128)
-    u = 0
-    for l, (x, y, orb1, orb2) in enumerate(interaction):
-        orb1, orb2 = int(orb1), int(orb2)
-        if orb1 < orb2:
-            P = np.zeros((6, 2))
-            P[orb1-1,0] = 1
-            P[orb2-1,1] = 1
-            for nu in [0,1,2,3]:
-                U_kdelta = np.zeros((2, 2, Ny, Nx), dtype=np.complex128)
-                factor = np.exp(-1j * (Kxmesh * x * a + Kymesh * y * b) / 2)
-                U_kdelta[0,0] = factor
-                U_kdelta[1,1] = factor.conj()
-                R = np.einsum('ij,jlxy-> ilxy', P, U_kdelta)
-                rhos[u] = np.einsum('ijxy, jl, mlxy-> imxy', R, sigmas[nu], R.conj())
-                u += 1
-        if orb1 == orb2:
-            P = np.zeros((6, 2))
-            P[orb1-1,0] = 1
-            P[orb2-1,1] = 1
-            for nu in [0]:
-                U_kdelta = np.zeros((2, 2, Ny, Nx), dtype=np.complex128)
-                factor = np.exp(-1j * (Kxmesh * x * a + Kymesh * y * b) / 2)
-                U_kdelta[0,0] = factor
-                U_kdelta[1,1] = factor.conj()
-                R = np.einsum('ij,jlxy-> ilxy', P, U_kdelta)
-                rhos[u] = np.einsum('ijxy, jl, mlxy-> imxy', R, sigmas[nu], R.conj())
-                u += 1
-    return hermitize_operator(rhos)
+    P = np.zeros((6, 2))
+    P[orb1 - 1, 0] = 1
+    P[orb2 - 1, 1] = 1
+    factor = np.exp(-1j * (Kxmesh * x * a + Kymesh * y * b) / 2).astype(np.complex128)
+    U_kdelta = np.zeros((2, 2, Ny, Nx), dtype=np.complex128)
+    U_kdelta[0, 0] = factor
+    U_kdelta[1, 1] = factor.conj()
+    R = np.einsum('ij,jlxy->ilxy', P, U_kdelta)
+    return hermitize_operator(np.einsum('ijxy,jl,mlxy->imxy', R, sigmas[nu], R.conj()))
 
-def make_single_rho_tilde(l_idx, interaction, a, b, Kymesh, Kxmesh, vecs):
+def rho_operators(Nop, Kymesh, Kxmesh, interaction, a, b, include_hartree2=True):
+    ''' all channels at once, (Nop, 6, 6, Ny, Nx); large for big grids, see single_rho_operator '''
+    channels = rpa_channels(interaction, include_hartree2)
+    if Nop is not None and Nop != len(channels):
+        raise ValueError(f"Nop={Nop}, but there are {len(channels)} channels (include_hartree2={include_hartree2})")
+    return np.array([single_rho_operator(ch, a, b, Kymesh, Kxmesh) for ch in channels])
+
+def make_single_rho_tilde(l_idx, interaction, a, b, Kymesh, Kxmesh, vecs, include_hartree2=True):
     """
-    Compute rhos_tilde for a SINGLE operator index l_idx.
+    Compute rhos_tilde for a SINGLE operator index l_idx (order of rpa_channels).
     Returns a Hermitian array of shape (6, 6, Ny, Nx), dtype=complex128.
     """
-    Ny, nx = Kymesh.shape
-    # Walk through interaction list to find which (x,y,orb1,orb2,nu)
-    # corresponds to flat index l_idx
-    u = 0
-    for x, y, orb1, orb2 in interaction:
-        orb1, orb2 = int(orb1), int(orb2)
-        nus = [0, 1, 2, 3] if orb1 < orb2 else ([0] if orb1 == orb2 else [])
-        for nu in nus:
-            if u == l_idx:
-                # ---- build this single rho ----
-                P = np.zeros((6, 2))
-                P[orb1 - 1, 0] = 1
-                P[orb2 - 1, 1] = 1
-                factor = np.exp(
-                    -1j * (Kxmesh * x * a + Kymesh * y * b) / 2
-                ).astype(np.complex128)
-                U_kdelta = np.zeros((2, 2, Ny, nx), dtype=np.complex128)
-                U_kdelta[0, 0] = factor
-                U_kdelta[1, 1] = factor.conj()
-                R = np.einsum('ij,jlxy->ilxy', P, U_kdelta)
-                rho = hermitize_operator(np.einsum(
-                    'ijxy,jl,mlxy->imxy', R, sigmas[nu], R.conj()
-                ))
-                # ---- apply operator_tilde transform ----
-                return hermitize_operator(operator_tilde(rho, vecs))
-            u += 1
-    raise IndexError(f"l_idx={l_idx} out of range (Nop={u})")
+    channels = rpa_channels(interaction, include_hartree2)
+    if not 0 <= l_idx < len(channels):
+        raise IndexError(f"l_idx={l_idx} out of range (Nop={len(channels)})")
+    rho = single_rho_operator(channels[l_idx], a, b, Kymesh, Kxmesh)
+    return hermitize_operator(operator_tilde(rho, vecs))
 
-def make_rho_tilde_factory(interaction, a, b, Kymesh, Kxmesh, vecs):
-    """Returns a callable  f(i) -> rhos_tilde[i]  computed on the fly."""
+def make_rho_tilde_factory(interaction, a, b, Kymesh, Kxmesh, vecs, include_hartree2=True):
+    """Returns a callable  f(i) -> rhos_tilde[i]  computed on the fly; f.n_channels is the number of channels."""
     def _get(i):
         return make_single_rho_tilde(i, interaction, a, b,
-                                     Kymesh, Kxmesh, vecs)
+                                     Kymesh, Kxmesh, vecs, include_hartree2=include_hartree2)
+    _get.n_channels = len(rpa_channels(interaction, include_hartree2))
     return _get
+
+''' same-bond constant s_nu (per spin) of the SB vertex, one value per channel and current direction:
+        s_nu = sum_a nbar_a C_{nu a},   C_{nu a} = (1/Nk) sum_k [ 1/2 {rho_nu(k), J(k)} ]_aa,
+    nbar_a = per-spin density of orbital a. C does not depend on the state (same_bond_weights, computed once);
+    s = C @ nbar (same_bond_constant).
+    s is the Pauli-forbidden (same-spin, same-bond) exchange half of the omega-independent constant in
+    chi_{rho_nu, J_E}; its Hartree half is Delta J2^S = delta_J2_tok(exclude_same_bond=False) - (...=True),
+    and Delta J2^S = - sum_nu Theta_nu s_nu rho_nu as operators. Subtract s from chi_rhojE0 in the SB vertex
+    whenever the Hartree half is not in mat (see TNS.velocities). For the Hartree and Hubbard channels
+    s = 0 (rho_nu is diagonal there and sum_k J_aa(k) = 0).
+    tok: orbital-basis current (2, 6, 6, Ny, Nx), as TNS.tok. C has shape (2, Nop, 6), s has shape (2, Nop). '''
+def same_bond_weights(interaction, a, b, Kymesh, Kxmesh, tok, include_hartree2=True):
+    Nk = Kymesh.size
+    channels = rpa_channels(interaction, include_hartree2)
+    C = np.zeros((2, len(channels), tok.shape[1]))
+    for n, ch in enumerate(channels):
+        r = single_rho_operator(ch, a, b, Kymesh, Kxmesh)
+        for d in range(2):
+            diag = 0.5 * (np.einsum('ijxy,jixy->i', r, tok[d]) + np.einsum('ijxy,jixy->i', tok[d], r))
+            C[d, n] = diag.real / Nk
+    return C
+
+def same_bond_constant(C, rho):
+    Nk = np.prod(rho.shape[-2:])
+    nbar = np.array([np.sum(rho[i, i]).real for i in range(rho.shape[0])]) / Nk
+    return C @ nbar
 
 ''' Fermi-Dirac function '''
 @njit
@@ -1286,8 +1297,10 @@ def compute_single_om_fused(
     thetas, tok_tilde_x, mat_tilde_x, tok_tilde_y, mat_tilde_y,
     energije,
     rho_tilde_factory, rho_tilde_cache, rho_tilde_lock,
-    eps=1e-5, bubble="exact"
+    eps=1e-5, bubble="exact", s_sb=None
 ):
+    ''' s_sb: None or (2, Nop) same-bond constants for x, y (tokovi.same_bond_constant, per spin), subtracted
+        from chi_rhojE0 in the SB vertex correction. '''
     Nop = len(thetas)
 
     thetas_diag = np.diag(thetas)
@@ -1304,28 +1317,25 @@ def compute_single_om_fused(
     else:
         raise ValueError("bubble must be 'exact' or 'quadrature'")
 
-    # ── chi0 matrix and its energy-weighted version (each element computed once) ──
+    # ── chi0 matrix ──────────────────────────────────────────────────────
     chi0 = np.zeros((Nop, Nop), dtype=np.complex128)
-    chi0E = np.zeros((Nop, Nop), dtype=np.complex128)
 
     for i in range(Nop):
         rho_i = get_rho_tilde(i, rho_tilde_cache, rho_tilde_factory, rho_tilde_lock)
         for j in range(i, Nop):
             rho_j = get_rho_tilde(j, rho_tilde_cache, rho_tilde_factory, rho_tilde_lock)
             chi0[i, j] = chi_UV(rho_i, rho_j, pi_mn, pi_nm)
-            chi0E[i, j] = chi_UV(rho_i, rho_j, piw_mn, piw_nm)
             if j != i:
                 chi0[j, i] = chi_UV(rho_j, rho_i, pi_mn, pi_nm)
-                chi0E[j, i] = chi_UV(rho_j, rho_i, piw_mn, piw_nm)
 
     # ── chi_jj0 ────────────────────────────────────────────────────────
     chi_jj0_x = chi_UV(tok_tilde_x, tok_tilde_x, pi_mn, pi_nm)
     chi_jjE0_x = chi_UV(tok_tilde_x, tok_tilde_x, piw_mn, piw_nm)
-    chi_jmat0_x = chi_UV(mat_tilde_x, tok_tilde_x, pi_mn, pi_nm)
+    chi_jmat0_x = chi_UV(tok_tilde_x, mat_tilde_x, pi_mn, pi_nm)
 
     chi_jj0_y = chi_UV(tok_tilde_y, tok_tilde_y, pi_mn, pi_nm)
     chi_jjE0_y = chi_UV(tok_tilde_y, tok_tilde_y, piw_mn, piw_nm)
-    chi_jmat0_y = chi_UV(mat_tilde_y, tok_tilde_y, pi_mn, pi_nm)
+    chi_jmat0_y = chi_UV(tok_tilde_y, mat_tilde_y, pi_mn, pi_nm)
 
     ''' l12_ab comes from correlation between charge and energy current, in this order !
         important when looking at a neq b '''
@@ -1345,20 +1355,16 @@ def compute_single_om_fused(
     chi_rhoj0_y = np.zeros(Nop, dtype=np.complex128)
     chi_rhojE0_y = np.zeros(Nop, dtype=np.complex128)
     chi_rhomat0_y = np.zeros(Nop, dtype=np.complex128)
-    chi_jrhoE0_x = np.zeros(Nop, dtype=np.complex128)
-    chi_jrhoE0_y = np.zeros(Nop, dtype=np.complex128)
     for i in range(Nop):
         rho_i = get_rho_tilde(i, rho_tilde_cache, rho_tilde_factory, rho_tilde_lock)
         chi_jrho0_x[i] = chi_UV(tok_tilde_x, rho_i, pi_mn, pi_nm)
         chi_rhoj0_x[i] = chi_UV(rho_i, tok_tilde_x, pi_mn, pi_nm)
         chi_rhojE0_x[i] = chi_UV(rho_i, tok_tilde_x, piw_mn, piw_nm)
-        chi_jrhoE0_x[i] = chi_UV(tok_tilde_x, rho_i, piw_mn, piw_nm)
         chi_rhomat0_x[i] = chi_UV(rho_i, mat_tilde_x, pi_mn, pi_nm)
 
         chi_jrho0_y[i] = chi_UV(tok_tilde_y, rho_i, pi_mn, pi_nm)
         chi_rhoj0_y[i] = chi_UV(rho_i, tok_tilde_y, pi_mn, pi_nm)
         chi_rhojE0_y[i] = chi_UV(rho_i, tok_tilde_y, piw_mn, piw_nm)
-        chi_jrhoE0_y[i] = chi_UV(tok_tilde_y, rho_i, piw_mn, piw_nm)
         chi_rhomat0_y[i] = chi_UV(rho_i, mat_tilde_y, pi_mn, pi_nm)
 
     # ── RPA ────────────────────────────────────────────────────────────
@@ -1382,41 +1388,23 @@ def compute_single_om_fused(
     dchi_jmat_xy = chi_jrho0_x @ thetas_diag @ inv @ chi_rhomat0_y
     dchi_jmat_yx = chi_jrho0_y @ thetas_diag @ inv @ chi_rhomat0_x
 
-    # ── SB (energy-weighted) vertex corrections, full RPA ─────────────────────
-    # previous version: chi_jrho0 Theta inv chi_rhojE0, i.e. the energy weight always on the last bubble
-    # of the chain. In the DC limit this puts (e - mu) on static bubbles (whole Fermi sea), which breaks
-    # PH symmetry (takarada/latex/tekst.tex, Sec. 4-5 and 9).
-    # Now: in the operator space {j_x, j_y, rho_1..rho_Nop}, with M = 1 - chi0 Theta (Theta = 0 in the
-    # j rows) and A = (chi - chi^dag)/2i the absorptive part, the RPA gives exactly
-    #     A_full = M^-1 A0 M^-dag            (unweighted: reproduces -Im chi_jj^RPA).
-    # SB form: the absorptive pair carries the energy weight (e - mu + w/2), the full complex RPA
-    # vertex dresses it on both sides:  A^SB = M^-1 A0^(e) M^-dag.
-    ext = Nop + 2
-    chi0_ext = np.zeros((ext, ext), dtype=np.complex128)
-    chi0_ext[0, 0], chi0_ext[0, 1] = chi_jj0_x, chi_jj0_xy
-    chi0_ext[1, 0], chi0_ext[1, 1] = chi_jj0_yx, chi_jj0_y
-    chi0_ext[0, 2:], chi0_ext[1, 2:] = chi_jrho0_x, chi_jrho0_y
-    chi0_ext[2:, 0], chi0_ext[2:, 1] = chi_rhoj0_x, chi_rhoj0_y
-    chi0_ext[2:, 2:] = chi0
-
-    chi0E_ext = np.zeros((ext, ext), dtype=np.complex128)
-    chi0E_ext[0, 0], chi0E_ext[0, 1] = chi_jjE0_x, chi_jjE0_xy
-    chi0E_ext[1, 0], chi0E_ext[1, 1] = chi_jjE0_yx, chi_jjE0_y
-    chi0E_ext[0, 2:], chi0E_ext[1, 2:] = chi_jrhoE0_x, chi_jrhoE0_y
-    chi0E_ext[2:, 0], chi0E_ext[2:, 1] = chi_rhojE0_x, chi_rhojE0_y
-    chi0E_ext[2:, 2:] = chi0E
-
-    Th_ext = np.diag(np.concatenate(([0.0, 0.0], np.asarray(thetas, dtype=np.float64)))).astype(np.complex128)
-    Minv = LA.inv(np.eye(ext) - chi0_ext @ Th_ext)
-    A0E = (chi0E_ext - chi0E_ext.conj().T) / 2j
-    dAE = Minv @ A0E @ Minv.conj().T - A0E
-    # stored as complex numbers whose imaginary part is the absorptive vertex correction, so that
-    # -Im(dchi_jjE)/omega is the vertex correction, like for the other dchi's. For xy, yx this takes the
-    # real part of dAE[0,1], dAE[1,0] (they are real when chi_xy = chi_yx).
-    dchi_jjE_x = 1j * dAE[0, 0]
-    dchi_jjE_y = 1j * dAE[1, 1]
-    dchi_jjE_xy = 1j * dAE[0, 1]
-    dchi_jjE_yx = 1j * dAE[1, 0]
+    # ── SB (energy-weighted) vertex corrections ──────────────────────────
+    # last-bubble form, as dchi_jj and dchi_jmat: the energy weight (e - mu + w/2) sits on the bubble next to
+    # J_E. s_sb removes the same-bond (Pauli-forbidden) exchange half of the omega-independent constant in
+    # chi_rhojE0; see tokovi.same_bond_constant and TNS.velocities (takarada: same rule, same-bond.tex).
+    # (The earlier sandwich form M^-1 A0^E M^-dag with the energy weight on the absorptive pair is not used.)
+    if s_sb is None:
+        rhs_x, rhs_y = chi_rhojE0_x, chi_rhojE0_y
+    else:
+        s_sb = np.asarray(s_sb)
+        if s_sb.shape != (2, Nop):
+            raise ValueError(f"s_sb must have shape (2, {Nop}), got {s_sb.shape}")
+        rhs_x, rhs_y = chi_rhojE0_x - s_sb[0], chi_rhojE0_y - s_sb[1]
+    dchi_jjE_x = chi_jrho0_x @ thetas_diag @ inv @ rhs_x
+    dchi_jjE_y = chi_jrho0_y @ thetas_diag @ inv @ rhs_y
+    # xy: charge current x, energy current y (as chi_jjE0_xy, dchi_jj_xy, dchi_jmat_xy)
+    dchi_jjE_xy = chi_jrho0_x @ thetas_diag @ inv @ rhs_y
+    dchi_jjE_yx = chi_jrho0_y @ thetas_diag @ inv @ rhs_x
 
     return (
         om, chi0, chi_rpa,
@@ -1446,14 +1434,20 @@ def compute_chi(
     rho_tilde_factory,
     verbose=True,
     n_workers=None, #None: number of CPU cores, or specify an integer
-    eps=1e-5, bubble="exact"
+    eps=1e-5, bubble="exact", s_sb=None
 ):
     ''' bubble="exact": accurate bubbles (precompute_Pi_all_exact, needs T > 0); "quadrature": previous
         Gauss-Legendre bubbles (nodes, weights, eps are only used then).
-        'dchi_jjE' is the SB vertex correction in full RPA with the energy weight on the absorptive pair. '''
+        'dchi_jjE' is the SB vertex correction chi_jrho0 Theta inv (chi_rhojE0 - s_sb).
+        s_sb: None or (2, Nop) for x, y (TNS.s_sb). rho_tilde_factory must use the same channels as thetas
+        (same include_hartree2). All results include the factor 2 for spin. '''
     omegas = np.asarray(omegas)
     N_om   = len(omegas)
     Nop    = len(thetas)
+    n_channels = getattr(rho_tilde_factory, "n_channels", Nop)
+    if n_channels != Nop:
+        raise ValueError(f"rho_tilde_factory has {n_channels} channels but thetas has {Nop}; "
+                         "use the same include_hartree2 for both")
 
     rho_tilde_cache = {}
     rho_tilde_lock = threading.Lock()
@@ -1467,7 +1461,7 @@ def compute_chi(
             rho_tilde_factory,
             rho_tilde_cache,   # <-- shared, persistent
             rho_tilde_lock,
-            eps=eps, bubble=bubble
+            eps=eps, bubble=bubble, s_sb=s_sb
         )
         return om_idx, result
 
@@ -1901,7 +1895,7 @@ def simulate_pulz(Kymesh, Kxmesh, hop, rho, a, b, U, V, perturbation_operator, m
                 if not do_freeze:
                     # Update fields for the next corrector iteration
                     f1 = helpers.H_fock(Kxmesh, Nk, rho_guess, a, V)
-                    h1 = helpers.H_hartree(rho_guess, Nk, U, V)
+                    h1 = helpers.H_hartree(rho_guess, Nk, U, V, hartree_list)
 
                 if err < tol:
                     break

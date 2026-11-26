@@ -13,7 +13,8 @@ import tns_tokovi as tokovi
 class TNS:
     def __init__(self, input_file, hopping_file, interaction_file, perturbation_file,
                  Ny=None, Nx=None, rho=None, energije=None, fs=None, vecs=None, fock=None, hartree=None, pos=None, faktor=None,
-                 V=None, U=None, mu=None, Gamma_oc=None, Gamma_tr=None, *, n_target=None,initial_guess=False):
+                 V=None, U=None, mu=None, Gamma_oc=None, Gamma_tr=None, *, n_target=None,initial_guess=False,
+                 include_hartree=None, include_hartree2=None, static_hartree=None, hartree_shift=None):
         
         """Read parameters and initialize the system.
 
@@ -22,6 +23,25 @@ class TNS:
         rebuild its mean fields and solve the T=0 state and mu for n_target.
         Other supplied state arrays are ignored; mu seeds the solve (or defaults
         to the input file). Gamma_oc=0 supports only n_target=2.
+        mu may be None / null in the input file when the state is solved here (GS or initial_guess):
+        the T=0 solvers do not need a guess (midgap for Gamma_oc=0, bracketing for Gamma_oc>0).
+
+        Hartree flags (keyword or input-file keys of the same name):
+        include_hartree (default True): dynamical Hartree field in the mean-field Hamiltonian, as before.
+            False: interaction with n -> n - <n> (takarada include_hartree=False), so no Hartree field.
+        static_hartree (default True, only used with include_hartree=False): keep the static Hartree shift
+            of a reference state as a fixed on-site energy, so that at that state the bands, gap and mu are
+            exactly the ones with Hartree. The shift is put into self.hop (k-independent, diagonal); it is a
+            one-body term, so it enters the band energies but no current operator, mat or Delta J2.
+            Reference state: the T=0 state solved here with Hartree (GS / initial_guess), or a supplied
+            external state that was solved with Hartree (its hartree array is nonzero). Then the shift is
+            frozen, self.hartree = 0 and self.hartree_list = []; at finite T only the Fock field changes.
+        hartree_shift: explicit 6x6 (or length-6 diagonal) shift instead of the frozen one, e.g.
+            'hartree_shift' saved by collect_data of an earlier include_hartree=False run. Needed to reuse an
+            external state from such a run (its hartree array is zero).
+        static_hartree=False: no shift at all (bands and phase change at the same U, V).
+        include_hartree2 (default = include_hartree): Hartree channels (sigma_0, sigma_z, Hubbard) in the RPA
+            kernel; False keeps only the Fock channels (sigma_x, sigma_y on the V-bonds), see tokovi.rpa_channels.
         """
         if initial_guess and rho is None:
             raise ValueError("initial_guess=True requires rho")
@@ -50,8 +70,13 @@ class TNS:
         self.parameters1 = list(params["parameters1"].values())
         self.parameters2 = list(params["parameters2"].values())
 
-        self.mu = params["mu"] if mu==None else mu
+        self.mu = params.get("mu") if mu is None else mu
         eps0 = params["eps0"]
+
+        self.include_hartree = bool(params.get("include_hartree", True) if include_hartree is None else include_hartree)
+        self.include_hartree2 = bool(params.get("include_hartree2", self.include_hartree)
+                                     if include_hartree2 is None else include_hartree2)
+        self.static_hartree = bool(params.get("static_hartree", True) if static_hartree is None else static_hartree)
 
         self.n_target = params["n_target"] if n_target==None else n_target
         self.faktor = params["faktor"] if faktor==None else faktor
@@ -65,7 +90,22 @@ class TNS:
 
         self.hop = helpers.H_hopping(self.kymesh, self.kxmesh, self.a, self.b, faktor=self.faktor, file=hopping_file)
         self.perturb = helpers.H_perturb(self.kymesh, self.kxmesh, self.a, self.b, file=perturbation_file)
-        self.hartree_list = helpers.make_hartree_list(interaction_file)
+        full_hartree_list = helpers.make_hartree_list(interaction_file)
+
+        # Hartree mode, see docstring. freeze: solve (or take) the state with Hartree, then freeze its shift
+        self.hartree_shift = np.zeros((6, 6), dtype=complex)
+        if hartree_shift is not None:
+            if self.include_hartree or not self.static_hartree:
+                raise ValueError("hartree_shift is used only with include_hartree=False and static_hartree=True")
+            hartree_shift = np.asarray(hartree_shift, dtype=complex)
+            if hartree_shift.shape == (6,):
+                hartree_shift = np.diag(hartree_shift)
+            if hartree_shift.shape != (6, 6) or np.any(np.abs(hartree_shift - np.diag(np.diag(hartree_shift))) > 0):
+                raise ValueError("hartree_shift must be a diagonal 6x6 matrix or a length-6 vector")
+            self.hartree_shift = hartree_shift
+            self.hop = self.hop + hartree_shift[:, :, np.newaxis, np.newaxis]
+        freeze = (not self.include_hartree) and self.static_hartree and hartree_shift is None
+        self.hartree_list = full_hartree_list if (self.include_hartree or freeze) else []
 
         self.rho = np.array(rho, dtype=complex, copy=True) if initial_guess else helpers.Rho0(self.Ny, self.Nx)
         if initial_guess and self.rho.shape != (6, 6, self.Ny, self.Nx):
@@ -91,8 +131,39 @@ class TNS:
             else:
                 self.rho, self.energije, self.fs, self.vecs, self.fock, self.hartree, self.err, self.n, self.mu = helpers.ground_state_fixed_filling(self.kxmesh, self.rho, self.hop, self.perturb, self.hartree, self.fock, self.a, self.U, self.V, 0.0, self.mu, self.parameters1[0], self.Gamma_oc, 1000, 0.5, 1e-12, 0.0, self.N_epsilon, self.hartree_list, self.n_target, 1e-7)
         else:      # if input data is provided, use it to initialize
+            if self.mu is None:
+                raise ValueError("A supplied external state needs its mu")
+            if not self.include_hartree:
+                # the state must solve the same Hamiltonian: check its Hartree field against the chosen mode
+                h_state = np.zeros((6, 6), dtype=complex) if hartree is None else np.asarray(hartree, dtype=complex)
+                h_rho = helpers.H_hartree(rho, self.Nk, self.U, self.V, full_hartree_list)
+                has_hartree = np.max(np.abs(h_state)) > 0
+                if freeze:
+                    if not has_hartree:
+                        raise ValueError("static_hartree=True with an external state without Hartree field: pass the "
+                                         "hartree_shift of the run that produced it (collect_data 'hartree_shift')")
+                    if not np.allclose(h_state, h_rho, rtol=0, atol=1e-8):
+                        raise ValueError("The supplied hartree array is not H_hartree(rho); cannot freeze it")
+                elif hartree_shift is not None:
+                    if has_hartree and not np.allclose(h_state, self.hartree_shift, rtol=0, atol=1e-8):
+                        raise ValueError("The supplied state has a Hartree field different from hartree_shift")
+                    hartree = np.zeros((6, 6), dtype=complex)   # its one-body part is now in self.hop
+                elif has_hartree:
+                    raise ValueError("include_hartree=False, static_hartree=False: the supplied state was solved with "
+                                     "Hartree and is not a solution without it. Use initial_guess=True with its rho, "
+                                     "or static_hartree=True")
             n = helpers.Occupation(rho)
             self.rho, self.energije, self.fs, self.vecs, self.err, self.n, self.fock, self.hartree = rho, energije, fs, vecs, 0.0, n, fock, hartree
+        if freeze:
+            # the state was solved with Hartree; keep its Hartree field as a fixed on-site energy. The state is
+            # then also a solution of the Hamiltonian without dynamical Hartree (same bands, same mu).
+            self.hartree_shift = np.array(self.hartree, dtype=complex, copy=True)
+            self.hop = self.hop + self.hartree_shift[:, :, np.newaxis, np.newaxis]
+            self.hartree = np.zeros((6, 6), dtype=complex)
+            self.hartree_list = []
+        if not self.include_hartree:
+            print('Hartree: no dynamical Hartree field (n -> n - <n>); static on-site shift ' +
+                  (f'{np.round(np.diag(self.hartree_shift).real, 5)} eV' if self.static_hartree else 'none'), flush=True)
         self.rho0 = self.rho
         self.mu0 = self.mu
 
@@ -129,7 +200,10 @@ class TNS:
                 pos.append([0.0,0.0])
             self.pos = np.array(pos)
         self.geom, self.phases = tokovi.input_data(self.kymesh, self.kxmesh, self.a, self.b, self.pos, self.kinetic_extend, self.interaction)
-        self.thetas = tokovi.thetas_kernel(self.interaction, self.U, self.V, self.a)
+        self.thetas = tokovi.thetas_kernel(self.interaction, self.U, self.V, self.a, include_hartree2=self.include_hartree2)
+        # state-independent weights of the same-bond constant s_sb (see velocities)
+        self.same_bond_weights = tokovi.same_bond_weights(self.interaction, self.a, self.b, self.kymesh, self.kxmesh,
+                                                          self.tok, include_hartree2=self.include_hartree2)
         self.velocities()
         
         self.phis = []
@@ -196,17 +270,31 @@ class TNS:
         self.L12yx_corr = []
         self.L12qyx_corr = [] 
 
-    def velocities(self, impose_deltas=True, impose_additional=False, add_delta_J2=True) -> None:
-        ''' mat_x, mat_y: non-local interaction current (interaction-bond vector piece), used as
-            L12 = SB + <j; mat>.
-            impose_deltas: Pauli principle explicitly on same-bond pairs (same-spin part), see
-            tokovi.compute_all_mf_matrices; does not change mat when add_delta_J2=True.
-            add_delta_J2: add the p-part of tokovi.delta_J2_tok (the <n>-subtraction in H_int, P_int), which
-            removes the Hartree term M3 (its opposite-spin part on same-bond pairs; the same-spin part is
-            cancelled by exchange). impose_additional=True is the older ad hoc removal of M3 and must not
-            be combined with add_delta_J2. See takarada/latex/tekst.tex. '''
+    @staticmethod
+    def check_current_flags(impose_additional, add_delta_J2):
         if add_delta_J2 and impose_additional:
             raise ValueError("add_delta_J2=True with impose_additional=True subtracts the Hartree part twice")
+        if not add_delta_J2 and not impose_additional:
+            raise ValueError("add_delta_J2=False with impose_additional=False counts the Hartree energy current twice "
+                             "(in mat and in the band energies of the SB term); use add_delta_J2=True")
+
+    def velocities(self, impose_deltas=True, impose_additional=False, add_delta_J2=True, exclude_same_bond=True) -> None:
+        ''' mat_x, mat_y: non-local interaction current (interaction-bond vector piece), used as
+            L12 = SB + <j; mat>; s_sb: same-bond constant for the SB vertex correction.
+            impose_deltas: Pauli principle explicitly on same-bond pairs (same-spin part), see
+            tokovi.compute_all_mf_matrices; does not change mat.
+            add_delta_J2: add the p-part of tokovi.delta_J2_tok (the <n>-subtraction in H_int, P_int), which
+            removes the Hartree term M3. impose_additional=True is the older ad hoc removal of M3; exactly one
+            of the two must be used.
+            exclude_same_bond (with add_delta_J2): which bookkeeping of the Pauli-forbidden same-spin same-bond
+            term (as in takarada, see same-bond.tex):
+              True  (B): delta_J2 subtracts only the opposite-spin Hartree term on same-bond pairs, and the SB
+                         vertex uses chi_rhojE0 - s_sb. Each piece (SB, <j;mat>, bubbles and vertex corrections)
+                         vanishes at a PH-symmetric point.
+              False (A): delta_J2 subtracts the full Hartree term, s_sb = 0. Same total, other pieces.
+            s_sb = 0 only for add_delta_J2=True, exclude_same_bond=False (Hartree half in mat).
+            See takarada/latex/tekst.tex. '''
+        self.check_current_flags(impose_additional, add_delta_J2)
         # Boltzmann's group velocities using Hellmann-Feynmann
         self.dfock_dk = tokovi.velocity_fock_HF(self.rho, self.kymesh, self.kxmesh, self.a, self.V)
         self.velocity_x = np.einsum('iixy-> ixy', tokovi.operator_tilde(self.dH_dk[0] + self.dfock_dk[0], self.vecs).real)
@@ -215,6 +303,11 @@ class TNS:
         # Kubo's velocities
         self.current_x = tokovi.hermitize_operator(tokovi.operator_tilde(self.tok[0], self.vecs))
         self.current_y = tokovi.hermitize_operator(tokovi.operator_tilde(self.tok[1], self.vecs))
+
+        # same-bond constant (per spin), shape (2, Nop) for x, y
+        s_sb = tokovi.same_bond_constant(self.same_bond_weights, self.rho)
+        hartree_half_in_mat = add_delta_J2 and not exclude_same_bond
+        self.s_sb = np.zeros_like(s_sb) if hartree_half_in_mat else s_sb
 
         # non-local interaction current
         mat1, mat2, mat3, mat4 = tokovi.compute_all_mf_matrices(self.kymesh, self.rho, self.geom, self.phases, self.a, self.b, self.U, self.V,
@@ -225,11 +318,11 @@ class TNS:
             mat = mat1 + mat2 + mat3 + mat4
         if add_delta_J2:
             # only the interaction-bond (p) part; the kinetic-bond part is contained in the SB term.
-            # exclude_same_bond=True for either impose_deltas: the same-spin same-bond Hartree term is cancelled
-            # by exchange (impose_deltas=False) or not there at all (impose_deltas=True), so it is never subtracted
             dJ2, _ = tokovi.delta_J2_tok(self.kinetic, self.interaction, self.pos, self.kxmesh, self.kymesh, self.rho,
-                                         self.U, self.V, self.a, self.b, exclude_same_bond=True)
+                                         self.U, self.V, self.a, self.b, exclude_same_bond=exclude_same_bond)
             mat = mat + dJ2
+        self.current_flags = dict(impose_deltas=impose_deltas, impose_additional=impose_additional,
+                                  add_delta_J2=add_delta_J2, exclude_same_bond=exclude_same_bond)
         mat_dag = np.swapaxes(mat.conj(), 1, 2)
         relative_error = np.linalg.norm(mat - mat_dag) / max(np.linalg.norm(mat), 1e-30)
         assert relative_error < 1e-10, (
@@ -264,11 +357,12 @@ class TNS:
 
     def run_Tdependence(self, input_temperature, save_during=False, file_name='out.npz', outfile_name='data_out.npz',
                         own_beta=None, betas_own=None, stops_own=None, deg=None,
-                        impose_deltas=True, impose_additional=False, add_delta_J2=True, bubble="exact"):
-        ''' impose_deltas, impose_additional, add_delta_J2: see velocities(). bubble: "exact" (accurate bubbles
-            for the vertex corrections) or "quadrature" (previous Gauss-Legendre bubbles). '''
-        if add_delta_J2 and impose_additional:
-            raise ValueError("add_delta_J2=True with impose_additional=True subtracts the Hartree part twice")
+                        impose_deltas=True, impose_additional=False, add_delta_J2=True, exclude_same_bond=True,
+                        bubble="exact"):
+        ''' impose_deltas, impose_additional, add_delta_J2, exclude_same_bond: see velocities().
+            bubble: "exact" (accurate bubbles for the vertex corrections) or "quadrature" (previous
+            Gauss-Legendre bubbles). '''
+        self.check_current_flags(impose_additional, add_delta_J2)
 
         with open(input_temperature, "r", encoding="utf-8") as f:
             params_all = json.load(f)
@@ -342,11 +436,13 @@ class TNS:
 
                 if self.Gamma_tr>0.0 and evaluate_transport_DC:
                     self.DC_coefficients(eps, Nomega, self.Gamma_tr, impose_deltas=impose_deltas,
-                                         impose_additional=impose_additional, add_delta_J2=add_delta_J2)
+                                         impose_additional=impose_additional, add_delta_J2=add_delta_J2,
+                                         exclude_same_bond=exclude_same_bond)
 
                 if self.Gamma_tr>0.0 and evaluate_vertex_DC:
                     self.DC_bubble_corr(nodes, weights, self.Gamma_tr, omega0, eps2, n_workers, impose_deltas=impose_deltas,
-                                        impose_additional=impose_additional, add_delta_J2=add_delta_J2, bubble=bubble)
+                                        impose_additional=impose_additional, add_delta_J2=add_delta_J2,
+                                        exclude_same_bond=exclude_same_bond, bubble=bubble)
 
                 if i > 0:
                     self.rho = rho_save
@@ -400,13 +496,15 @@ class TNS:
 
         return l11_x, l12_x, l12q_x, l11_y, l12_y, l12q_y, l11_xy, l12_xy, l12q_xy, l11_yx, l12_yx, l12q_yx
     
-    def DC_coefficients(self, eps, Nomega, Gamma, impose_deltas=True, impose_additional=False, add_delta_J2=True):
+    def DC_coefficients(self, eps, Nomega, Gamma, impose_deltas=True, impose_additional=False, add_delta_J2=True,
+                        exclude_same_bond=True):
         T = self.Ts[-1]
         epsilon_max = np.sqrt(np.abs(np.arccosh(1/(eps*4*T))) * 2 * T)
         epsilons = np.linspace(-epsilon_max, epsilon_max, Nomega, dtype=np.float64)
         mfd1 = -tokovi.fd_1(epsilons, T)
 
-        self.velocities(impose_deltas=impose_deltas, impose_additional=impose_additional, add_delta_J2=add_delta_J2)
+        self.velocities(impose_deltas=impose_deltas, impose_additional=impose_additional, add_delta_J2=add_delta_J2,
+                        exclude_same_bond=exclude_same_bond)
 
         # Boltzmann coefficients
         K0b_x, K1b_x, K0b_y, K1b_y, K0b_xy, K1b_xy = tokovi.Kn_boltzmann(self.velocity_x, self.velocity_y, self.energije, self.mu, T)
@@ -465,15 +563,18 @@ class TNS:
         self.L12qyx.append(l12qyx)
 
     def DC_bubble_corr(self, nodes, weights, Gamma, omega0, eps, n_workers=None,
-                       impose_deltas=True, impose_additional=False, add_delta_J2=True, bubble="exact"):
-        self.velocities(impose_deltas=impose_deltas, impose_additional=impose_additional, add_delta_J2=add_delta_J2)
-        self.factory = tokovi.make_rho_tilde_factory(self.interaction, self.a, self.b, self.kymesh, self.kxmesh, self.vecs)
+                       impose_deltas=True, impose_additional=False, add_delta_J2=True, exclude_same_bond=True,
+                       bubble="exact"):
+        self.velocities(impose_deltas=impose_deltas, impose_additional=impose_additional, add_delta_J2=add_delta_J2,
+                        exclude_same_bond=exclude_same_bond)
 
         mu_ = self.mu / Gamma
         invt = Gamma / self.Ts[-1]
 
-        rho_tilde_factory = tokovi.make_rho_tilde_factory(self.interaction, self.a, self.b, self.kymesh, self.kxmesh, self.vecs)
-        results_x, results_y, results_xy, results_yx = tokovi.compute_chi(omega0, Gamma, mu_, invt, nodes, weights, self.thetas, self.current_x, self.mat_x, self.current_y, self.mat_y, self.energije, rho_tilde_factory, eps=eps, n_workers=n_workers, verbose=True, bubble=bubble)
+        rho_tilde_factory = tokovi.make_rho_tilde_factory(self.interaction, self.a, self.b, self.kymesh, self.kxmesh, self.vecs,
+                                                          include_hartree2=self.include_hartree2)
+        self.factory = rho_tilde_factory
+        results_x, results_y, results_xy, results_yx = tokovi.compute_chi(omega0, Gamma, mu_, invt, nodes, weights, self.thetas, self.current_x, self.mat_x, self.current_y, self.mat_y, self.energije, rho_tilde_factory, eps=eps, n_workers=n_workers, verbose=True, bubble=bubble, s_sb=self.s_sb)
 
         ''' xx '''
         Chi_jj0 = - results_x['chi_jj0'].imag
@@ -603,12 +704,14 @@ class TNS:
         invt = Gamma / self.Ts[-1]
         mu_ = self.mu / Gamma
 
-        rho_tilde_factory = tokovi.make_rho_tilde_factory(self.interaction, self.a, self.b, self.kymesh, self.kxmesh, self.vecs)
+        rho_tilde_factory = tokovi.make_rho_tilde_factory(self.interaction, self.a, self.b, self.kymesh, self.kxmesh, self.vecs,
+                                                          include_hartree2=self.include_hartree2)
 
+        # mat_x, mat_y and s_sb from the last velocities() call (flags in self.current_flags)
         results_x, results_y, results_xy, results_yx = tokovi.compute_chi(omega0, Gamma, mu_, invt, nodes, weights, self.thetas,
                                                   self.current_x, self.mat_x, self.current_y, self.mat_y,
                                                   self.energije, rho_tilde_factory,
-                                                  n_workers=n_workers, eps=eps, bubble=bubble)
+                                                  n_workers=n_workers, eps=eps, bubble=bubble, s_sb=self.s_sb)
         return omega0, results_x, results_y, results_xy, results_yx
 
     def reset(self):
@@ -621,7 +724,7 @@ class TNS:
         self.rho = helpers.Rhoinfty(self.Ny, self.Nx)
         self.hartree = helpers.H_hartree(self.rho, self.Nk, self.U, self.V, self.hartree_list)
         self.fock = helpers.H_fock(self.kxmesh, self.Nk, self.rho, self.a, self.V)
-        _, energije, fs, vecs, _, _, _, _ = helpers.Rho_next(self.kxmesh, self.rho, self.hop, self.perturb, self.hartree, self.fock, self.a, self.U, self.V, 0, self.mu, self.Gamma, 50, 0.5, 1e-10, eps0=0.0, N_epsilon=5, hartree_list=self.hartree_list)
+        _, energije, fs, vecs, _, _, _, _ = helpers.Rho_next(self.kxmesh, self.rho, self.hop, self.perturb, self.hartree, self.fock, self.a, self.U, self.V, 0, self.mu, self.Gamma_oc, 50, 0.5, 1e-10, eps0=0.0, N_epsilon=5, hartree_list=self.hartree_list)
         self.energije = energije
         self.fs = fs
         self.vecs = vecs
@@ -634,7 +737,8 @@ class TNS:
                 'fock' : self.fock,
                 'hartree' : self.hartree,
                 'mu' : self.mu,
-                'phi' : self.phi
+                'phi' : self.phi,
+                **self.hartree_settings()
                 }
         return data
     
@@ -663,7 +767,7 @@ class TNS:
         fock = self.fock
         mu = self.mu
         for i in range(steps):
-            rho_new, energije_new, _, vecs_new, fock_new, hartree_new, err, n = helpers.Rho_next(self.kxmesh, rho, self.hop, self.perturb, hartree, fock, self.a, self.U, self.V, self.T, mu + i*dmu, self.Gamma, maxiter, mix, epsilon, 0.0, 5, hartree_list=self.hartree_list)
+            rho_new, energije_new, _, vecs_new, fock_new, hartree_new, err, n = helpers.Rho_next(self.kxmesh, rho, self.hop, self.perturb, hartree, fock, self.a, self.U, self.V, self.T, mu + i*dmu, self.Gamma_oc, maxiter, mix, epsilon, 0.0, 5, hartree_list=self.hartree_list)
             if np.sign(n_target - n0) * np.sign(n - n_target) == +1:
                 break
             print(n, flush=True)
@@ -761,9 +865,18 @@ class TNS:
                 'fock' : self.fock,
                 'fs' : self.fs,
                 'Gamma_tr' : self.Gamma_tr,
-                'Gamma_oc' : self.Gamma_oc
+                'Gamma_oc' : self.Gamma_oc,
+                **self.hartree_settings()
                 }
         return data
+
+    def hartree_settings(self):
+        ''' Hartree mode of this run; 'hartree_shift' is needed to reuse a state of an include_hartree=False,
+            static_hartree=True run (pass it as hartree_shift=...) '''
+        return {'include_hartree': self.include_hartree,
+                'include_hartree2': self.include_hartree2,
+                'static_hartree': self.static_hartree,
+                'hartree_shift': self.hartree_shift}
 
     def collect_results(self):
 
@@ -791,6 +904,8 @@ class TNS:
             "occupations": self.occupations,
 
             "Ts": self.Ts,
+            **self.hartree_settings(),
+            **({f"flag_{k}": v for k, v in self.current_flags.items()} if hasattr(self, "current_flags") else {}),
 
             "L11_boltz" : self.L11_boltz,
             "L12_boltz" : self.L12_boltz,
